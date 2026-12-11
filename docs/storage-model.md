@@ -1,14 +1,13 @@
 # Assquack Storage Model
 
-Date: 2026-05-08
+Date: 2026-09-10
 
 ## Position
 
 Assquack uses embedded DuckDB as its primary storage engine. The MVP write
 target is a native `.duckdb` database file on a local writable filesystem path.
-This keeps materialization close to DuckDB's intended embedded model and avoids
-persisting large raw JSON or intermediate file fragments just so DuckDB can
-infer, replay, and query data later.
+Bounded NDJSON fragments live beside the database as local working and diagnostic
+evidence while DuckDB builds the typed asset table.
 
 The primary database file is not an object-storage artifact. Do not use ABFSS,
 ADLS, or another remote object-store path as the mutable primary location for a
@@ -18,11 +17,15 @@ with existing lake conventions.
 
 ## Database Path
 
-The default database path is configuration-level:
+The zero-configuration database path is relative to the process's current
+working directory:
 
 ```text
-${ASSQUACK_HOME:-/data/assquack}/{environment}/assquack.duckdb
+<current-working-directory>/assquack.duckdb
 ```
+
+`ASSQUACK_HOME` or direct `AssquackConfig` values override that default for
+deployments and exceptional runtimes.
 
 Asset authors should not choose database placement in the asset decorator for
 the common case. Runtime and project configuration own placement through
@@ -32,102 +35,196 @@ Example configuration:
 
 ```yaml
 assquack:
-  home: ${oc.env:ASSQUACK_HOME,/data/assquack}
-  environment: ${oc.env:ENVIRONMENT,dev}
-  database_path: ${assquack.home}/${assquack.environment}/assquack.duckdb
+  home: ${oc.env:ASSQUACK_HOME,.}
+  database_path: ${assquack.home}/assquack.duckdb
   duckdb:
-    temp_directory: ${oc.env:DUCKDB_TEMP_DIRECTORY,/data/assquack/tmp}
+    temp_directory: ${oc.env:DUCKDB_TEMP_DIRECTORY,${assquack.home}/tmp}
     extensions:
       - json
       - parquet
       - azure
       - postgres
   exports:
-    enabled: true
     base_uri: abfss://lake/exports/assquack
 ```
 
-The runtime must provide a writable local path for `ASSQUACK_HOME` and any
-DuckDB temp directory. Multiple database files can be supported later through
-configuration, but database placement is not part of the asset identity API.
+Asset use or explicit `config.attach()` creates this default without extra
+configuration. Import alone creates no disk database unless `ASSQUACK_HOME` or
+`ASSQUACK_DATABASE_PATH` is present; see [initialization](configuration.md#core-paths).
+Deployments must provide writable paths for any configured database home and
+DuckDB temp directory. Database placement comes from configuration. The resolved
+database path contributes to request identity.
 
 ## Concurrency
 
-A DuckDB database file has one writer at a time. Assquack must enforce this rule
-with an Assquack lock keyed by the resolved database path before opening a
-write-capable connection or starting materialization.
+Assquack attaches configured files to one actual DuckDB default connection using
+public `attachment_name` catalogs. Asset tables, staging tables and metadata use
+fully qualified catalog/schema/table references. Each publication transaction
+writes one destination database, including its successful run and asset metadata.
 
-The lock is an application-level guard around the database file, not a
-replacement for DuckDB's own transaction rules. Its responsibilities are:
+Each store attaches and initializes its destination when created. Its later
+operations reuse that attached connection under the shared lock rather than
+repeating attachment setup. New stores and explicit attachment requests still
+check database names, paths and shared engine settings.
 
-- serialize write-capable Assquack materializations for the same database path;
-- fail or wait predictably when another writer owns the path;
-- keep lock ownership independent of asset name, because two assets can share
-  one database file;
-- allow external orchestrators to add their own concurrency controls without
-  becoming core Assquack dependencies.
+A process-wide reentrant lock protects complete synchronous database operations,
+including BEGIN through COMMIT or ROLLBACK. Source functions and generators run
+outside it, so awaited child assets and concurrent async captures can progress.
+Active runs are tracked by destination and run ID, preventing recovery from marking
+another live capture abandoned. Capture completion order determines publication
+order when two runs target the same table. The last successful publication replaces
+the entire table, even when the runs belong to different assets. The lock prevents
+overlapping database writes; it does not reserve a table for one asset. See
+[multiple assets writing to the same table](developer-api.md#multiple-assets-writing-to-the-same-table)
+for the effect on published data and retained fragments.
 
-Multiple readers are acceptable when the database is opened read-only or after a
-materialization transaction has completed.
+```mermaid
+flowchart LR
+  Sources[Async source capture] --> Fragments[Completed NDJSON]
+  Fragments --> Lock[Shared connection lock]
+  Lock --> Stage[Qualified staging table]
+  Stage --> Transaction[One destination transaction]
+  Transaction --> Published[Table and metadata committed]
+```
+
+No per-task connection or long-lived read-only transaction is created. Native
+relations remain lazy and may see subsequent replacements; see
+[query lifetime](developer-api.md#results-and-lifetime). The default connection and
+its attachment file handles live for the process lifetime. This is a single-process
+writer model, not support for alternating external writers between asset runs.
+DuckDB enforces file ownership across processes. Direct concurrent multi-threaded
+use of its global connection bypasses Assquack's coordination and is unsupported.
 
 ## Internal Schemas
 
-Assquack reserves the `assquack` schema for system metadata. It also reserves a
-staging schema for run-local working tables, recommended as `assquack_stage`.
-User asset tables should live in sanitized asset schemas and tables chosen from
-asset metadata and bound arguments.
+Assquack reserves the `assquack_meta` schema for system metadata. The distinct
+name avoids colliding with the `assquack` catalog that DuckDB derives from the
+default `assquack.duckdb` filename. Assquack also reserves a staging schema for
+run-local typed candidate tables, recommended as `assquack_stage`. User asset
+tables should live in sanitized asset schemas and tables chosen from asset
+metadata and bound arguments.
 
 Reserved schema purposes:
 
 ```text
-assquack        system metadata tables
-assquack_stage  raw and shaped staging tables for active or recent runs
+assquack_meta   system metadata tables
+assquack_stage  typed candidate tables for active runs
 <asset_schema>  durable user-facing asset tables and views
 ```
 
 ## System Tables
 
 The MVP metadata catalog is stored inside the same DuckDB database file as the
-asset tables. Bootstrap must create the `assquack` schema and the following
+asset tables. Bootstrap creates the `assquack_meta` schema and the following
 tables.
 
 ```mermaid
 erDiagram
-  ASSETS ||--o{ RUNS : materializes
-  ASSETS ||--o{ SCHEMAS : records
-  ASSETS ||--o{ SCHEMA_OBSERVATIONS : observes
+  ASSETS ||--o{ REQUESTS : identifies
+  ASSETS ||--o{ RUNS : records
+  REQUESTS ||--o{ RUNS : executes
   RUNS ||--o{ EXPORTS : writes
+  RUNS ||--o{ ASSETS : latest_publication
 ```
 
-`assquack.assets` is the asset manifest. `assquack.runs` records materialization
-attempts and their final status. `assquack.schemas` stores run-level schema
-evidence such as JSON structure summaries. `assquack.schema_observations`
-stores path-level evidence across runs. `assquack.exports` records external
-artifacts such as current-state Parquet or run snapshots. `uri` is the logical
-target, such as `mad://bronze/orders.parquet`; `resolved_uri` is the concrete
-target used by DuckDB; `role` distinguishes the default compatibility export
-from secondary legacy exports.
+`assets` stores each dataset's derived ID, unique name, unique schema/table,
+latest publication pointer and last-used config. `requests` links callable inputs
+to that asset. `runs` records each execution, including cache hits, with its own
+configuration and stage diagnostics. `exports` records completed external writes
+against the publishing run. See [identity derivation](asset-identity.md).
+There is no manifest table: `AssquackStore.manifest()` assembles the public
+manifest from these records.
 
-Developer-facing docs describe the purpose of these tables. The concrete MVP
-DDL belongs to the implementor-facing
-[Local DuckDB Core epic](epics/01-mvp/01-local-duckdb-core.md#metadata-table-contracts).
+Export records retain their logical URI, resolved URI and destination fingerprint.
+The fingerprint distinguishes exports made with different resolved settings without
+storing captured authentication inputs. See
+[export fingerprints](exports.md#why-destinations-need-fingerprints).
+
+### Metadata DDL
+
+The current schema is defined in [catalog.py](../src/assquack/_storage/catalog.py).
+The following omits only the configured database qualifier:
+
+```sql
+CREATE TABLE assquack_meta.assets (
+    asset_id VARCHAR PRIMARY KEY,
+    asset_name VARCHAR NOT NULL UNIQUE,
+    schema_name VARCHAR NOT NULL,
+    table_name VARCHAR NOT NULL,
+    latest_published_run_id VARCHAR,
+    config JSON NOT NULL,
+    UNIQUE (schema_name, table_name)
+);
+
+CREATE TABLE assquack_meta.requests (
+    request_id VARCHAR PRIMARY KEY,
+    asset_id VARCHAR NOT NULL,
+    operation_name VARCHAR NOT NULL,
+    definition_signature VARCHAR,
+    materialization_mode VARCHAR NOT NULL,
+    first_materialized_at TIMESTAMPTZ,
+    last_materialized_at TIMESTAMPTZ
+);
+
+CREATE TABLE assquack_meta.runs (
+    run_id VARCHAR PRIMARY KEY,
+    request_id VARCHAR NOT NULL,
+    asset_id VARCHAR NOT NULL,
+    runtime TIMESTAMPTZ NOT NULL,
+    materialized_at TIMESTAMPTZ,
+    duration_ms BIGINT,
+    incoming_row_count BIGINT,
+    published_row_count BIGINT,
+    config JSON NOT NULL,
+    pipeline_status JSON NOT NULL
+);
+
+CREATE TABLE assquack_meta.exports (
+    export_id VARCHAR PRIMARY KEY,
+    run_id VARCHAR NOT NULL,
+    alias VARCHAR,
+    uri VARCHAR NOT NULL,
+    resolved_uri VARCHAR NOT NULL,
+    destination_fingerprint VARCHAR NOT NULL,
+    format VARCHAR NOT NULL,
+    options_json JSON,
+    file_details JSON NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL
+);
+```
+
+### Run stages and current publications
+
+`pipeline_status` contains resolve, materialize, stage, publish, export and
+cleanup entries. Each has a status; failed stages include their error type and
+message. Any failed stage makes the execution fail. Publication success is saved
+with the table and asset pointer in one transaction, so a later export or cleanup
+failure does not invalidate committed data.
+
+Cache-hit calls have independent diagnostic run rows. They skip materialize,
+stage and publish, retain the original publication pointer and do not renew TTL.
+Export records still reference the run that published the exported data.
+
+Fragment and staging availability is checked against actual directories and
+DuckDB tables. There are no ownership or pruning flags in run metadata.
+Incompatible pre-release databases fail clearly; no migration or deletion occurs.
 
 ## Asset Tables
 
-Each asset gets a stable `asset_id` derived from explicit `name=` when supplied,
-otherwise from the declared asset path or function name plus bound arguments.
-Resolved export destinations, credentials, export base URIs, and database paths
-must not change the canonical identity. Assquack uses that identity to
-derive or validate:
+`assquack_meta.requests.first_materialized_at` and `last_materialized_at` are
+nullable `TIMESTAMPTZ` publication dates. Both remain null until the first
+successful publication. The first date stays fixed; the last advances on each
+successful publication, using the same timestamp as `runs.materialized_at`.
+Registration, cache hits, and failed attempts do not advance either date.
+Run attempts and their status belong in `assquack_meta.runs`. An export failure
+after publication does not undo the table or its publication dates.
 
-- the metadata row in `assquack.assets`;
-- a sanitized schema name;
-- a sanitized table name;
-- the current durable asset table;
-- staging table names for each run;
-- export records and cache state.
+Asset IDs hash the asset name and resolved schema/table. Request IDs hash that
+asset ID with the function identity, defaulted arguments, operation name and mode.
+All asset/request/run IDs use MD5 hexadecimal strings of 32 characters. Database
+path and runtime config do not contribute; see [identity derivation](asset-identity.md).
 
-The current table is the user-facing table queried by `AssquackResult.query()`
+The current table is the user-facing table queried by `AssquackAsset.query()`
 and exported to Parquet when exports are enabled. For MVP `replace` mode,
 materialization builds staging tables first, then swaps or replaces the current
 table inside a DuckDB transaction.
@@ -139,40 +236,42 @@ Near-term modes can reuse the same table model:
 - `snapshot` retains historical rows or per-run tables and exposes current or
   latest views.
 
-## Staging Tables
+## Local Fragments And Candidate Tables
 
-Every materialization run should use staging tables in `assquack_stage`. Staging
-is the working area where yielded source data becomes durable DuckDB rows,
-schema evidence, and typed projections before promotion to the current table.
-
-Recommended raw staging shape includes run and batch identifiers, row ordering,
-load timestamps, optional source URI/hash provenance, and `_qa_payload VARIANT`
-for the observed source payload.
-
-Recommended shaped staging shape:
+Every fresh materialization writes JSON-shaped source rows to:
 
 ```text
-assquack_stage.shaped_<asset_id>_<run_id>
+<fragment-directory>/database_id=<database-id>/asset=<safe-asset-name>/request_id=<request-id>/run_id=<run-id>/fragment=<number>.ndjson
 ```
 
-Shaped staging projects stable or promoted fields into typed columns. It may
-retain `_qa_payload` when policy requires raw, bronze, audit, or discovery
-access, but raw staging is the mandatory evidence surface. During a run,
-Assquack may add newly discovered shaped columns. It should not drop columns
-just because an API omitted fields in the current batch.
+The configured fragment directory defaults beside the database. A database ID
+derived from its normalized absolute file path separates databases sharing that
+directory. Names make folders readable; request and run IDs distinguish captures. This is local ingestion storage,
+independent of export aliases. No old-path migration or compatibility is provided.
+Fragments complete through atomic rename before reading. The configured byte-size
+target never splits a whole record.
 
-The exact staging DDL belongs to the implementor-facing
-[Replace Materialization epic](epics/01-mvp/02-replace-materialization.md#staging-table-contracts).
+DuckDB's native JSON reader scans the complete fragment set and builds a typed
+candidate table in `assquack_stage`. The current asset table is updated only
+after the candidate is ready to commit.
 
-Raw staging is the evidence surface. Shaped staging is the promotion surface.
-The current asset table is updated only after staging and metadata writes are
-ready to commit.
+Inferred types are preserved, including `JSON` for heterogeneous columns.
+Future explicit `VARIANT` payload retention is separate from this inference policy.
+Retention defaults to one successful and three failed staging tables, and zero
+successful and three failed fragment sets per destination table, shared across
+request identities. All four counts are [configurable](configuration.md#fragment-retention). Each run
+records its asset ID and selected config snapshot. Cleanup reads original absolute
+fragment roots from each run's config, so later configuration changes do not
+redirect deletion. It lists remaining fragment run folders and matches them to
+eligible catalog records; it does not probe each historical run path. Skipped
+materializations are excluded. Only existing directories or staging tables count
+toward allowances. Names and table locations come from the linked asset record.
 
-Staging retention is intentionally bounded. Keep the latest successful raw
-staging table per asset for diagnostics, keep the latest three failed run
-staging sets per asset, and prune older tables from `assquack_stage`. The
-materialization lifecycle owns the retention rule; storage code should provide
-the cleanup operations needed to enforce it.
+Config snapshots contain resolved storage paths and omit private destination
+runtime state. Config changes warn and update assets.config; each run keeps its
+own snapshot. Existing shared-engine constraints still apply to DuckDB settings.
+
+See [cleanup rules](materialization-lifecycle.md#fragment-retention-and-interrupted-runs).
 
 ## Reserved Metadata Columns
 
@@ -194,13 +293,13 @@ Column meanings:
 - `_qa_loaded_at`: timestamp when Assquack loaded the row;
 - `_qa_source_uri`: optional source URI or export/source reference;
 - `_qa_source_hash`: optional hash for source or row provenance;
-- `_qa_payload`: optional semi-structured payload, `VARIANT` by default;
+- `_qa_payload`: future optional semi-structured payload retention using `VARIANT`;
 - `_qa_raw_json`: optional lossless text retention for explicit audit needs.
 
-`_qa_payload` is the default durable representation for unknown or volatile
-nested payloads. DuckDB `JSON` is still useful for parsing, validation, and
-schema inference, but Assquack should not persist full raw JSON dumps by default
-as the normal storage path for dynamic structures.
+`_qa_payload` is an optional durable representation for unknown or volatile
+nested payloads. DuckDB's native JSON reader and JSON functions use the local
+fragments for schema inference; a whole-row `VARIANT` is not required in every
+current table.
 
 ## Exports And Object Storage
 
@@ -213,11 +312,11 @@ database location. Use object storage for:
 - source data reads;
 - compatibility with existing datalake conventions.
 
-`assquack.exports` records each exported artifact with its run, asset, logical
-URI, resolved URI, role, format, row count, optional byte count/hash, options,
-and creation timestamp. DuckDB's Azure extension should be the first choice for
-`abfss://` reads and writes when available. A filesystem fallback can be added
-only where DuckDB's native integration cannot satisfy the deployment target.
+`assquack_meta.exports` records each exported artifact with its publishing run, logical
+URI, resolved URI, destination fingerprint, format, writer options, empty file_details,
+and creation timestamp. DuckDB is the export writer, using its Azure extension
+for `abfss://` targets. A replacement filesystem writer is outside the current
+scope.
 
 ## Future Shared Storage
 
@@ -236,8 +335,8 @@ database inside PostgreSQL.
   are resolved.
 - [Developer API](developer-api.md): how declared asset names and paths seed
   identity without exposing storage placement.
-- [Materialization Lifecycle](materialization-lifecycle.md): how staging tables
-  are populated and swapped into current tables.
+- [Materialization Lifecycle](materialization-lifecycle.md): how local fragments
+  become a candidate and then the current table.
 - [Schema Inference](schema-inference.md): how schema evidence is stored and
   promoted.
 - [Exports](exports.md): why object storage is an output surface, not the

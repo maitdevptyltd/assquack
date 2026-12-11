@@ -1,310 +1,338 @@
 # Materialization Lifecycle
 
-Assquack materialization is table-first. Running an asset loads observed data
-into DuckDB staging tables, promotes a shaped result into the asset's current
-table, records metadata inside DuckDB, and only then writes optional
-compatibility exports such as Parquet.
+Assquack captures source rows in local NDJSON fragments, lets DuckDB infer a
+combined schema across the completed fragment set, builds a typed candidate
+table, and transactionally publishes that table as the current asset. Optional
+exports happen afterwards.
 
-Schema discovery is part of the run, but this document only names the lifecycle
-touchpoints. Detailed inference and type resolution policy belongs in
-[schema-inference.md](schema-inference.md).
+The implementation follows five processing stages and a final cleanup stage. The
+[architecture review](reviews/2026-11-06-architecture-and-run-flow.md) records the
+design discussion; the [implementation phase](epics/01-mvp/08-request-and-run-pipeline.md)
+tracks validation and final choices.
 
 ## Lifecycle At A Glance
 
 ```mermaid
 flowchart LR
-  Resolve[Resolve identity and config] --> Cache[Check cache metadata]
-  Cache --> Run[Create run record]
-  Run --> Raw[Load raw VARIANT evidence]
-  Raw --> Shape[Project shaped staging]
-  Shape --> Commit[Swap current table]
-  Commit --> Export[Write compatibility exports]
-  Export --> Result[Return AssquackResult]
+  Request[Bind AssquackRequest at execution] --> Resolve
+  Resolve -->|Fresh extraction| Materialize
+  Materialize --> Stage
+  Stage --> Publish
+  Publish --> Export
+  Resolve -->|Cached publication| Export
+  Export --> Cleanup
+  Cleanup --> Result[AssquackResult]
 ```
 
-1. Bind arguments and resolve the asset identity, table, and export target.
-2. Check cache metadata before calling the user function.
-3. Create a run record and run-scoped staging tables.
-4. Execute the asset function and normalize returned or yielded batches.
-5. Load each batch into raw evidence staging.
-6. Observe schema evidence and project rows into shaped staging.
-7. Commit the current table swap and successful metadata update in one short
-   transaction.
-8. Export the committed current table if configured.
-9. Return an `AssquackResult` pointing at the current DuckDB table.
+An awaited asset call creates an `AssquackRequest` when execution starts. It binds
+supplied and previously bound arguments, applies defaults, and selects the effective
+configuration: call override, attached asset config or defaults. Arguments and
+configuration retain their Python references. Request resolution completes before
+registration. See [object boundaries](asset-concepts.md). Changes before execution apply;
+producer argument mutations remain visible to the caller. The request fixes identity
+and paths before producer execution. Keep configuration unchanged during an active
+call; see [argument behaviour](developer-api.md#call-arguments-and-execution).
 
-The current table is the durable source of truth. Exports are compatibility
-outputs for lake consumers and legacy file-backed flows.
+`AssquackRun` exists before cache lookup and holds execution state separately.
+Resolve populates its identity, cache result and prepared `export_targets` in
+place. Later stages read that same run; the coordinator retains export resources
+in its `ExitStack` until cleanup finishes.
 
-## Argument And Path Resolution
+| Stage | Work | Recorded result |
+| --- | --- | --- |
+| Resolve | Register the asset/request/run, check cache and prepare exports. | Resolve status; missing export destination fails before ingestion. |
+| Materialize | Stream producer output into fragments. | Materialize status and incoming count. |
+| Stage | Infer types and load the staging table. | Stage status. |
+| Publish | Replace the maintained table and update its publication. | Publish success, counts, time and pointer committed together. |
+| Export | Write requested files. | Export status and a record for each completed output. |
+| Cleanup | Apply retention and release export resources. | Cleanup status; failure fails the execution. |
 
-Resolution happens before cache lookup or source IO:
+`pipeline_status` holds these entries as JSON. Failed entries include
+`error_type` and `error_message`; successful/skipped entries need no error fields.
+Cleanup runs in finally even after an earlier failure. Both errors are retained
+without replacing the original failure. Successful publication remains valid.
 
-- Bind call arguments with the decorated function signature, including values
-  provided through `.with_arguments()`.
-- Render templated asset names, table overrides, export aliases, and path
-  fragments from those bound arguments.
-- Resolve the positional decorator string as an export alias. By convention a
-  legacy-looking path maps to a `mad://...` export target unless an explicit
-  export URI or file type alias is provided.
-- Resolve database placement from `AssquackConfig`, not from the asset
-  decorator. The MVP writes to the configured local `.duckdb` file.
-- Compute the stable `asset_id` from the explicit `name=` when supplied,
-  otherwise from the declared asset path or function name plus bound arguments.
-  Resolved export destinations, credentials, and export base URIs must not
-  participate in identity.
-- Derive sanitized DuckDB schema and table names from the resolved asset
-  identity, unless `table=` provides an explicit stable name.
+A cache hit creates its own diagnostic run row. Materialize, stage and publish
+are skipped; exports reference the original publishing run and do not renew TTL.
+The connection lock keeps the selected table stable through cache-hit exports.
+Fresh producer execution holds no database lock across an await.
 
-Path resolution does not decide where the primary data lives. The primary data
-lives in DuckDB; resolved paths describe optional exports and source metadata.
-File suffixes and export aliases may seed default names and formats, but they
-are not mutable storage placement.
+A cache-hit artifact has `cached=True` and no run ID, store, staging table or
+fragments. Its `query()` returns `None` immediately, without database or file
+access. `result.run_id` still identifies the reused publication. The query return
+type is `duckdb.DuckDBPyRelation | None`; real artifacts continue to query only
+retained staging. Supplying the cached artifact as input contributes no rows;
+supplying the whole cached result reads its maintained asset.
 
-## Cache Check
+## Operational Logging
 
-`cache_first()` is evaluated after resolution and before the asset function is
-called.
+Assquack uses standard Python loggers below `assquack`. The application owns
+handlers, formatting and filtering. For a standalone script:
 
-The cache check should read Assquack metadata, not filesystem fragments:
+```python
+import logging
 
-- Find the latest successful run for the resolved `asset_id`.
-- Verify the resolved current table exists in DuckDB.
-- Check TTL or freshness rules against `materialized_at`.
-- If the caller requires an export artifact, verify a matching export row exists
-  and, where practical, that the URI is readable.
-
-On a cache hit, Assquack returns an `AssquackResult` for the current table and
-does not create a new run record or call the user function. On a cache miss, the
-normal materialization path starts.
-
-## Run Record
-
-Each non-cached materialization creates a row in `assquack.runs` before loading
-data:
-
-- `run_id`: unique identifier for this attempt.
-- `asset_id`: resolved asset identity.
-- `status`: starts as `running`.
-- `runtime`: when the run started.
-- `materialized_at`: set only after the current table commit succeeds.
-- `duration_ms`, `row_count`, and `error`: filled at completion or failure.
-
-`assquack.assets` is also bootstrapped or updated for the resolved asset if it
-does not already exist. A failed run remains visible for diagnosis but must not
-advance the asset's latest successful state.
-
-## Batch And Yield Normalization
-
-The materializer treats the function output as observed data, not a declared
-contract.
-
-The function may:
-
-- return one supported object;
-- return an iterable of rows;
-- yield sync or async batches;
-- yield pages from an API client.
-
-Supported batch inputs include Python mappings and lists, pandas DataFrames,
-Arrow tables or record batches, DuckDB relations, and HTTP responses. Each
-input is normalized into a row set with a stable per-run ordering:
-
-- `_qa_batch_id`: monotonically increasing batch number.
-- `_qa_row_number`: row number within the normalized run.
-- `_qa_loaded_at`: ingestion timestamp.
-- optional source metadata such as `_qa_source_uri` and `_qa_source_hash`.
-
-Normalization should avoid materializing the whole asset in Python memory.
-Large inputs are processed as chunks, and each chunk is discarded after it has
-been staged and observed.
-
-## Raw Evidence Staging
-
-Raw evidence staging captures exactly what the current run observed, without
-making a durable full-size raw JSON dump the default.
-
-The staging table is run-scoped and always keeps the observed payload as
-`_qa_payload VARIANT`:
-
-```text
-assquack_stage.raw_<asset_id>_<run_id>
+logging.basicConfig(level=logging.INFO)
+logging.getLogger("assquack").setLevel(logging.INFO)
 ```
 
-The concrete staging DDL belongs to the implementor-facing
-[Replace Materialization epic](epics/01-mvp/02-replace-materialization.md#staging-table-contracts).
+At INFO, each call reports stage starts and completions, elapsed milliseconds,
+cache hit/miss/disabled decisions, completed capture counts, committed publication,
+export starts/completions/skips and overall completion after cleanup. A cache hit
+explicitly says that materialization is skipped and includes both the current
+invocation ID (`run`) and the reused publication ID (`publication`). No producer,
+staging or publication work runs on that path. Export skips mean that Assquack
+found a completed export manifest; they do not verify the external file contents.
 
-For Python mapping/list rows, the materializer may serialize the current chunk
-to transient JSON so DuckDB can cast it into `VARIANT`, but that transient text
-is discarded after insertion. For typed inputs such as Arrow or DataFrames, the
-materializer can insert typed columns directly while still preserving
-`_qa_payload` in raw staging as the evidence surface for the run.
+Set the `assquack` logger to DEBUG for the reason behind a cache miss (no
+publication, different request identity, missing table or expired publication) and
+each completed fragment's index and row count. Any application handler must
+also allow DEBUG. These details use existing execution state without extra
+source queries. Pipeline records include the request identity, qualified table and
+invocation ID once resolution has established them. Export records use the
+publication ID and output position rather than destination URIs.
 
-Raw staging is not the final user table. It exists to feed schema observation,
-typed projection, auditing during the run, and failure diagnostics.
+Producer return does not mean source extraction is finished: generators and lazy
+DuckDB relations execute during capture. Stage-start messages show where work
+began, but there is no periodic heartbeat or percentage progress during a long
+producer call, native query, COPY or inference operation. Native fragment events
+appear after COPY returns and each output is registered. Contention through
+`database_operation` logs waiting and acquisition with catalog and elapsed time;
+direct internal lock acquisitions, including native fragment capture, do not.
 
-## Shaped Staging
+Publication completion is logged after its transaction commits. Later export
+failure does not undo that publication. Failures retain their original traceback
+and add stage, invocation, asset and table context. New progress messages exclude
+row contents, bound arguments, SQL statements and credential-bearing paths.
+Existing exception tracebacks remain unchanged and can contain details from
+producer or third-party errors. Request-resolution failures propagate before registration and before a database
+run row exists. Hard process termination cannot guarantee a final
+failure or completion message.
 
-Shaped staging is the candidate result table for the run. It contains:
+## Storage Boundaries
 
-- reserved Assquack metadata columns such as `_qa_run_id` and `_qa_loaded_at`;
-- promoted typed columns extracted from observed payload paths;
-- optional `_qa_payload VARIANT` for raw or bronze assets when retention policy
-  keeps the payload beyond raw staging;
-- optional `_qa_raw_json` only when the asset explicitly asks for lossless text
-  retention.
+Request registration leaves `first_materialized_at` and `last_materialized_at`
+null until publication succeeds. The first date is set once; the last advances
+on subsequent successful publications. Transaction rollback preserves the prior
+table and both dates. Capture failures and cache hits leave them unchanged;
+export failure after commit leaves the successful publication recorded. See
+[asset metadata](storage-model.md#asset-tables).
 
-Unlike raw staging, shaped staging and the committed current table do not always
-include `_qa_payload`, and a retained payload column is not automatically a
-universal `NOT NULL` contract. The default MVP path can use raw staging for
-inference while deferring final shaped/current retention policy to the
-semi-structured evidence work.
+The request carries the asset's declared mode into execution. The mode is validated before opening the database, and the asset metadata records
+that same mode. Publish selects the framework-owned publication strategy. Only `replace` is
+supported; unknown modes fail before cache lookup or source capture.
 
-Each chunk is projected from raw staging into shaped staging using the effective
-schema for the asset. Missing fields become `NULL`. Casts should use
-conservative `try_cast`-style expressions so a single bad value can be recorded
-as evidence without crashing the whole run unless the asset opts into strict
-validation.
+Run IDs use MD5 of the request ID, a colon and UTC execution-start timestamp:
+`hashlib.md5(f"{request_id}:{runtime.isoformat()}".encode()).hexdigest()`.
+Asset, request and run IDs are all 32 hexadecimal characters. See
+[identity derivation](asset-identity.md) for their distinct inputs.
 
-Newly observed columns may be added to shaped staging during the run. Existing
-promoted columns are not dropped just because the source omitted them in a
-batch. The rules for path observation, type widening, nested structures, sparse
-objects, and schema promotion are covered in
-[schema-inference.md](schema-inference.md).
+An identical pair or hash collision is rejected by the run primary key before
+capture; it does not overwrite the existing run, fragments, or published table.
+Database-specific fragment namespaces separate matching run IDs in different
+databases. Directory creation does not add a separate collision check; see the
+[reviewed decision](reviews/2026-12-10-fragment-path-collisions.md).
+Cache-hit results identify the reused publication; the call has a separate diagnostic run record.
 
-## Staging Retention
+The three paths are independent:
 
-Staging is bounded diagnostic evidence, not an append-only history. The current
-asset table and Assquack metadata are the durable state; retained staging exists
-so maintainers can inspect the payloads that explain the latest success or the
-most recent failures.
+- the fragment directory is local working and diagnostic storage;
+- the `.duckdb` file contains canonical asset state and metadata;
+- an export alias identifies an optional compatibility output.
 
-Default retention is per asset:
+By default, fragments live under
+`fragments/database_id=<database-id>/asset=<safe-asset-name>/request_id=<request-id>/run_id=<run-id>/` beside the configured database.
+Changing an export from local storage to ADLS does not move the fragments or
+the database.
 
-- keep the raw staging table for the latest successful run;
-- keep staging tables for the latest three failed runs;
-- drop shaped staging after a successful publish because the current table is
-  the shaped result;
-- drop transient chunk tables after insertion, observation, and projection;
-- drop older staging tables during post-run cleanup and maintenance cleanup.
+## Fragment Capture
 
-When a new run succeeds, its raw staging table becomes the retained successful
-diagnostic table and any older successful raw staging table for that asset is
-eligible for removal. When a run fails, its staging remains only if it is one of
-the latest three failed attempts for that asset. Crash recovery or explicit
-maintenance cleanup should apply the same rule to orphaned tables in
-`assquack_stage`.
+`AssquackConfig.ingestion.fragment_target_mb` controls the target byte size of
+each fragment. Python inputs stream one record at a time.
+The Python writer counts serialized UTF-8 bytes including each newline, then completes
+the fragment after a whole record reaches or exceeds the target. Oversized
+records stay intact; capture never creates an empty trailing fragment. See
+[Configuration](configuration.md#local-ingestion-fragments) for units and defaults.
 
-## Transaction Boundary
+The shared Python byte writer accepts mappings and iterables of mappings directly.
+DuckDB relations use native serialization; pandas DataFrames, Arrow Tables and
+RecordBatches first become relations and use that same writer. Optional pandas
+and Arrow libraries are needed only for their corresponding objects.
 
-The source call and chunk loading should not hold the final commit transaction
-open. External API calls, Python iteration, and large staging writes can take a
-long time, while the current table must remain stable for readers.
+Native capture writes JSON directly from a default-connection relation with
+DuckDB COPY through a Python replacement scan. The scan binds the original
+relation under a unique name checked against existing tables and views. It creates
+no SQL view and performs no eager count or first-row probe. There is no temporary
+Parquet, pandas, Arrow or Python row-conversion bridge. pandas and Arrow inputs become native
+relations on the same default connection. Foreign-connection relations fail
+explicitly before any data is copied.
 
-Use two boundaries:
+COPY returns the files written by that chunk, so capture does not repeatedly list
+fragments from earlier chunks. Assquack sorts those paths and counts each file's
+records in bounded buffers before registering it.
 
-- **Materialization attempt boundary**: acquire the Assquack writer lock for the
-  configured database path, create the `running` run record, load raw staging,
-  build shaped staging, and record schema observations. The current table is not
-  changed during this phase.
-- **Commit transaction boundary**: once shaped staging is complete and validated,
-  open a short DuckDB transaction that swaps the current table and updates
-  metadata declaring the run successful.
+COPY size targets are approximate and may be exceeded. Empty COPY files are
+removed before fragment registration. Failed COPY output stays partial for normal
+failed-run retention; it is never inference input. Retained native results stay
+usable after capture. See [general queries](developer-api.md#general-database-queries).
 
-If anything fails before or during the commit transaction, the previous current
-table remains the latest successful version. The run is marked failed, the error
-is recorded, and run-scoped staging is pruned according to the bounded retention
-policy.
+Sync and async iterables dispatch each yielded item through its matching route,
+including mixed batches. An `AssquackResult` is unwrapped to its asset. An `AssquackAsset` reads its maintained table without
+cache lookup or reexecution. An `AssquackDefinition` executes normally (including its
+cache preference), then follows the result route using the caller's configuration.
+Asset authors decode HTTP responses themselves; direct response handling is not
+supported. This 29 October approval supersedes earlier HTTP support and pending
+pandas/Arrow routing notes in the [writer decisions](journal/2026-09-08-mvp-scope.md#fragment-writer-decisions-28-october-2026).
 
-## Replace Mode MVP
+Nested assets, including dependencies awaited through child tasks, can publish
+while the parent captures. No transaction or connection lock spans user source
+execution. Each run has independent metadata and active-run tracking; publication
+transactions are synchronous, serialized and confined to one database.
 
-`replace` is the only MVP materialization mode. It is a full refresh:
+The asset's effective config selects its publication destination. General SQL
+inside sources and generators uses DuckDB's current default and search path;
+nested asset execution does not switch them. Failed sync/async generators close
+in the consuming task so their cleanup runs before capture exits.
+A failed or cancelled capture records failure without replacing
+the previous table. Publication failure rolls back both table replacement and
+successful metadata updates. Exports start after commit.
 
-1. Build raw evidence staging for the run.
-2. Build shaped staging for the run.
-3. Validate that shaped staging has the expected reserved columns and effective
-   schema.
-4. In the commit transaction, replace the stable current table with the shaped
-   staging contents.
-5. Update metadata so cache and query calls point at the new successful run.
+A fragment is first written with a `.partial` suffix. Assquack flushes and
+renames it to `.ndjson` only when that fragment is complete. DuckDB receives an
+explicit list of completed fragments; partial files are never inference input.
+The run directory receives `_COMPLETE` only after source capture finishes.
 
-An empty result is still a valid replacement if the asset's effective schema can
-be represented. The current table should exist after the run, even with zero
-rows, so `.exists()` and `.query()` are table-based rather than file-based.
+For lazy DuckDB relations, write directly and delete any empty COPY output instead
+of first executing `limit(1).fetchone()`. The
+[empty-fragment benchmark](../benchmarks/empty-check-20261103/results.md) found
+direct writing faster for nonempty aggregation/window queries and the million-row
+empty scan/filter cases. Pre-checking won some small empty cases, so this is not
+a universal speed claim. Direct writing avoids evaluating a nonempty source twice
+and preserves the result of volatile queries. Already materialized pandas/Arrow
+inputs retain their cheap empty checks.
 
-## Result Table Swap
+**Hard requirement: no empty fragments, regardless of input type or writer.**
+Empty inputs and empty batches produce no fragment files. Every completed
+fragment must contain at least one record. If a native writer such as DuckDB
+`COPY` creates empty output files, Assquack must delete those files before
+registering completed fragments or marking capture complete. Empty files must
+never enter fragment metadata or the schema-inference input list. An empty
+extraction remains a valid replacement with zero fragments; `_COMPLETE` is a
+run marker, not a fragment.
 
-Readers should either see the previous committed current table or the new
-committed current table. They should not observe a half-loaded table as the
-asset result.
+## Schema And Candidate Table
 
-The concrete swap strategy belongs to the implementor-facing
-[Replace Materialization epic](epics/01-mvp/02-replace-materialization.md#publish-contract).
+DuckDB's native JSON reader scans every completed fragment with full sampling,
+field union, and nested inference enabled. The configured current-run strategy
+resolves its columns without historical schema or detailed observations. Rules
+live in [Schema Inference](schema-inference.md).
 
-## Metadata Update
+Fragment reads start with a 32 MiB DuckDB object-size setting. If DuckDB reports
+an oversized JSON record, Assquack scans the completed fragments in bounded byte
+buffers, measures the largest serialized record and retries the read once using
+that size. Later reads in the run reuse the recovered setting. Normal reads need
+no extra scan; recovery neither repeats extraction nor rewrites fragments. Other
+read errors and a failed retry follow the usual failure behavior below.
 
-The successful commit updates metadata together with the table swap:
+The candidate table contains `_qa_run_id`, `_qa_loaded_at`, and the effective
+typed columns. Source columns absent from the current extraction disappear. DuckDB-inferred types are preserved, including `JSON`. No schema history is stored
+as part of this refactor.
 
-- `assquack.assets`: asset name, signature, schema/table name, mode, and
-  `updated_at`.
-- `assquack.runs`: `status = 'success'`, `materialized_at`, `duration_ms`,
-  `row_count`, and cleared `error`.
-- `assquack.schemas`: compact schema evidence for the run.
-- `assquack.schema_observations`: path/type/count evidence collected while
-  loading chunks.
+## Transaction And Failure Behavior
 
-The latest successful run is derived from these tables. Cache checks should not
-depend on exported Parquet or raw fragment files to decide whether the table is
-fresh.
+Source capture and JSON scanning do not run inside the final publication
+transaction. The short transaction replaces the stable current table and marks
+the run published together, including the physical table's current-publication
+record, so readers see either the previous asset or the new one.
+
+On capture or inference failure, the previous current table remains valid and
+the run is marked failed. Completed fragments and any partial fragment remain
+local diagnostic evidence subject to retention.
+
+### Fragment retention and interrupted runs
+
+After each completed attempt, the default retention policy keeps one successful
+and three failed staging tables, and zero successful and three failed fragment
+sets. Requests writing to the same database, schema and table share each
+allowance. Failed staging is retainable only if created. Request identity still
+controls cache matching and identifies each run's inputs.
+
+Configure all four counts through [RetentionPolicy](configuration.md#fragment-retention).
+Zero removes that category after completion. Counts refer to runs, not files or
+bytes. Incoming artifact queries use only the retained staging table. When staging
+expires, `ArtifactExpiredError` is raised even if diagnostic fragments remain;
+queries never reread fragments or repeat inference. Empty inputs still query their
+real empty staging table. Run ID and row count remain available after expiry.
+Artifact queries check whether the staging table still exists; other query errors retain their native types.
+
+Successful runs are ordered by publication time, then runtime; failed attempts
+by runtime. Run IDs break exact timestamp ties deterministically. A published run
+whose export failed counts as successful for retention. With positive successful-run allowances, a failed refresh preserves the latest
+successful retained inputs.
+The published table, metadata and exports are never deleted by this policy.
+Uncached retries extract afresh; valid cache-enabled retries reuse publication.
+
+At the next call for the table, recovery marks interrupted runs across its request
+identities as failed before cache lookup. It excludes process-local active runs,
+including nested and concurrent captures and runs still exporting. A committed
+publication stays successful if interruption happened during export. Cleanup runs
+at invocation exit, using that invocation's retention settings. Definitions writing to the same asset share retention allowances. Changed settings warn and apply; they are not merged.
+The connection lock protects recovery and cleanup; DuckDB's attachment ownership
+excludes other process writers.
+
+Each run records its asset ID and original config. Cleanup lists the remaining
+run directories under saved fragment roots and matches them to eligible catalog
+runs before applying retention ordering. Skipped materializations are excluded;
+cache hits still recover and clean up earlier captures. Missing directories do
+not consume slots, and unknown or active runs are not selected for deletion.
+Failed deletion or resource release fails the cleanup stage and the execution;
+it does not undo publication. No ownership or pruning flags are persisted.
+
+Discovery lists each relevant asset location and its existing eligible request
+folders once, rather than probing a path for every historical run. Empty request
+folders left after pruning still need to be listed. Catalog queries still examine
+run history, and matching in memory scales with eligible records; this change
+reduces filesystem work rather than bounding all cleanup work independently of
+history.
+
+The policy applies to earlier runs recorded with the current metadata schema.
+Older pre-release databases without the required run fields need a fresh database
+path; Assquack reports the incompatibility and does not migrate or delete them.
+
+An empty extraction is a valid replacement. Assquack publishes an empty table
+with only `_qa_run_id` and `_qa_loaded_at`, even when a prior table had source
+columns. It does not reuse historical schema.
 
 ## Export Phase
 
-Export happens after the current table commit. It reads from the committed
-DuckDB table and writes configured compatibility artifacts, commonly Parquet to
-local storage or ADLS.
-
-The export phase should:
-
-- use DuckDB `COPY` or native extension support where possible;
-- write current-state exports from the stable current table;
-- optionally write run-scoped snapshots for recovery or legacy consumers;
-- insert a row into `assquack.exports` after a successful write.
-
-An export failure must not silently roll back a successful table
-materialization. If an asset or caller requires export success, the public call
-may raise after recording the export error, but the committed DuckDB table
-remains the latest valid result.
-
-## Later Modes
-
-Append, merge, and snapshot should reuse the same front half of the lifecycle:
-argument resolution, cache check, run record, yield normalization, raw evidence
-staging, shaped staging, and schema observation. They differ at the commit
-strategy.
-
-`append` will insert shaped staging rows into the current table instead of
-replacing it. Rows keep `_qa_run_id` and `_qa_loaded_at`, and a current view may
-hide superseded rows if the asset defines that behavior later.
-
-`merge` will require key columns and commit through DuckDB `MERGE INTO`, using
-shaped staging as the source of upserts. Merge policy must define duplicate key
-handling, delete semantics, and how schema changes interact with existing
-current rows.
-
-`snapshot` will retain historical versions, either as per-run tables or as a
-versioned history table with current/latest views. Snapshot export can write
-both the current state and run-specific artifacts.
-
-These modes should not be added until `replace` is reliable. A partial
-incremental model would make cache behavior, metadata, and recovery harder to
-reason about than explicit full refreshes.
+Exports read from the committed current table. An export failure can fail the
+public call, but it does not roll back the successful table materialization.
+The JSON publish entry remains successful; export or cleanup has its own failed
+entry and error details. Any failed entry makes the overall execution fail.
+Cache state is based on DuckDB metadata and the current table, not fragment or
+export existence alone.
 
 ## Related Docs
 
-- [Developer API](developer-api.md): the asset calls that start this lifecycle.
-- [Schema Inference](schema-inference.md): the deep inference rules used during
-  raw and shaped staging.
-- [Storage Model](storage-model.md): the system, asset, and staging tables used
-  by the lifecycle.
-- [Exports](exports.md): the compatibility export phase after materialization.
-- [Roadmap](roadmap.md): when follow-up materialization modes are expected.
+- [Developer API](developer-api.md): asset calls that start materialization.
+- [Schema Inference](schema-inference.md): native JSON inference and evidence.
+- [Storage Model](storage-model.md): local and durable storage responsibilities.
+- [Configuration](configuration.md): fragment and DuckDB settings.
+- [Exports](exports.md): compatibility publication after materialization.
+
+
+## Incoming Artifacts and Published Counts
+
+`AssquackCollector` uses the existing writer and its incoming-row count. The run's
+`AssquackArtifact` spans all completed fragments, even when file splitting differs
+from producer page boundaries. Its typed staging table is retained independently from raw fragments. Defaults
+keep the latest successful staging table and remove successful raw fragments.
+
+The store measures `SELECT count(*)` from the final table after replacement and
+inside the same transaction as publication metadata. That value becomes
+`runs.published_row_count` and the manifest's `published_row_count`.
+`runs.incoming_row_count` records capture instead. Unknown measurements remain
+NULL after an early failure; empty completed captures record zero.
+
+See [asset concepts](asset-concepts.md) for artifact access and lifetime. Staging retention supports inspection of incoming data now; implementing
+append and merge remains separate work.

@@ -3,6 +3,10 @@ __pycache__/
 *$py.class
 
 .pytest_cache/
+# Local scratch directories used for offline test runs.
+/.tmp/
+# Local agent test and probe artifacts.
+/.local/
 .ruff_cache/
 .pyright/
 .mypy_cache/
@@ -13,3 +17,8 @@ htmlcov/
 dist/
 build/
 *.egg-info/
+
+# Local raw benchmark measurements, console logs and generated scratch data.
+/benchmarks/capture-20261102-pyright.json
+/benchmarks/capture-results-20261102/*
+!/benchmarks/capture-results-20261102/results.md

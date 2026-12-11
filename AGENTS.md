@@ -37,7 +37,7 @@ Use focused skills instead of expanding this file with task-specific detail.
 
 - Keep Assquack standalone and framework-agnostic.
 - Do not reintroduce `database_scope` as a public asset API argument.
-- Use `VARIANT` for durable dynamic payload storage.
+- Preserve DuckDB-inferred column types, including `JSON`; do not force them to `VARIANT`.
 - Treat DuckDB tables and Assquack metadata as the source of truth.
 - Treat exports as compatibility artifacts.
 - Keep docs connected through relevant links, like a small knowledge graph.
@@ -70,6 +70,15 @@ Use focused skills instead of expanding this file with task-specific detail.
 - Run relevant tests, lint, type checks, and `git diff --check` when available.
 - Do not commit unless the user asks. If committing, use Conventional Commits.
 
+## Fragment Collision Reviews
+
+Read [the fragment collision decision](docs/reviews/2026-12-10-fragment-path-collisions.md)
+before reopening fragment ownership or directory-collision findings. Require a
+concrete supported reproduction that defeats the documented protections.
+An exception followed by cleanup, a frozen clock or a manually seeded orphan
+alone does not establish a reachable collision. Do not restore ownership
+metadata or collision-specific cleanup state for the reviewed scenario.
+
 ## Validation
 
 For documentation changes, run the checks in the documentation skill. For code
@@ -77,3 +86,11 @@ changes, run the checks in the coding skill and any project tooling introduced
 by the package scaffold.
 
 Always report checks run and any checks that could not run.
+
+## Local Scratch Artifacts
+
+- Put temporary scripts, patches, test runs, benchmark data, and dependency
+  environments under the ignored `.tmp/` directory, using task subdirectories.
+- Do not create root-level `.tmp-*` files or folders. For pytest, use a unique
+  `.tmp/<task>/pytest` path with `--basetemp` when a local test directory is needed.
+- Keep durable benchmark results in their existing tracked results directories.
